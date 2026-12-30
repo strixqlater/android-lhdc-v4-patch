@@ -1,5 +1,5 @@
 diff --git a/android/app/src/com/android/bluetooth/a2dp/A2dpCodecConfig.java b/android/app/src/com/android/bluetooth/a2dp/A2dpCodecConfig.java
-index bdab78b..c64a0bc 100644
+index bdab78b..417b6b8 100644
 --- a/android/app/src/com/android/bluetooth/a2dp/A2dpCodecConfig.java
 +++ b/android/app/src/com/android/bluetooth/a2dp/A2dpCodecConfig.java
 @@ -61,6 +61,13 @@ class A2dpCodecConfig {
@@ -16,7 +16,37 @@ index bdab78b..c64a0bc 100644
  
      private BluetoothCodecConfig[] mCodecConfigOffloading = new BluetoothCodecConfig[0];
  
-@@ -319,8 +326,20 @@ class A2dpCodecConfig {
+@@ -120,6 +127,29 @@ class A2dpCodecConfig {
+         mA2dpNativeInterface.setCodecConfigPreference(device, codecConfigArray);
+     }
+ 
++    /**
++     * Returns the config that switches a device from AAC or SBC to LHDC V3/V4, or null if no switch
++     * is needed. Same request as selecting the codec in the developer options.
++     */
++    static BluetoothCodecConfig getLhdcv3SwitchConfig(BluetoothCodecStatus codecStatus) {
++        BluetoothCodecConfig current = codecStatus.getCodecConfig();
++        if (current == null
++                || (!current.isMandatoryCodec()
++                        && current.getCodecType() != BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC)) {
++            return null;
++        }
++        for (BluetoothCodecConfig config : codecStatus.getCodecsSelectableCapabilities()) {
++            BluetoothCodecType type = config.getExtendedCodecType();
++            if (type != null && type.getCodecId() == CODEC_ID_LHDCV3) {
++                return new BluetoothCodecConfig.Builder()
++                        .setExtendedCodecType(type)
++                        .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
++                        .build();
++            }
++        }
++        return null;
++    }
++
+     void enableOptionalCodecs(BluetoothDevice device, BluetoothCodecStatus currentCodecStatus) {
+         if (currentCodecStatus != null && !currentCodecStatus.getCodecConfig().isMandatoryCodec()) {
+             Log.i(
+@@ -319,8 +349,20 @@ class A2dpCodecConfig {
              mA2dpSourceCodecPriorityLhdcv5 = value;
          }
  
@@ -38,7 +68,7 @@ index bdab78b..c64a0bc 100644
          codecConfig =
                  new BluetoothCodecConfig.Builder()
                          .setCodecType(BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC)
-@@ -365,6 +384,14 @@ class A2dpCodecConfig {
+@@ -365,6 +407,14 @@ class A2dpCodecConfig {
                          .setCodecPriority(mA2dpSourceCodecPriorityLhdcv5)
                          .build();
          codecConfigArray[6] = codecConfig;
@@ -53,6 +83,117 @@ index bdab78b..c64a0bc 100644
  
          return codecConfigArray;
      }
+diff --git a/android/app/src/com/android/bluetooth/a2dp/A2dpService.java b/android/app/src/com/android/bluetooth/a2dp/A2dpService.java
+index 480fc35..e3a3131 100644
+--- a/android/app/src/com/android/bluetooth/a2dp/A2dpService.java
++++ b/android/app/src/com/android/bluetooth/a2dp/A2dpService.java
+@@ -1017,6 +1017,7 @@ public class A2dpService extends ConnectableProfile {
+ 
+                     mExposedActiveDevice = device;
+                     updateAndBroadcastActiveDevice(device);
++                    mHandler.post(() -> maybeSwitchToLhdcv3(device));
+                     return;
+                 }
+             }
+@@ -1084,6 +1085,7 @@ public class A2dpService extends ConnectableProfile {
+             mExposedActiveDevice = device;
+             updateAndBroadcastActiveDevice(device);
+         }
++        maybeSwitchToLhdcv3(device);
+         return true;
+     }
+ 
+@@ -1232,6 +1234,35 @@ public class A2dpService extends ConnectableProfile {
+         }
+     }
+ 
++    /**
++     * Switches the active device from AAC or SBC to LHDC V3/V4, once per connection.
++     *
++     * <p>A headset that initiates the connection also selects the codec, regardless of the local
++     * codec priorities. Runs after the device was exposed as active, like a selection by the user.
++     */
++    void maybeSwitchToLhdcv3(BluetoothDevice device) {
++        BluetoothCodecStatus codecStatus;
++        synchronized (mStateMachines) {
++            A2dpStateMachine sm = mStateMachines.get(device);
++            if (sm == null
++                    || !device.equals(mActiveDevice)
++                    || !device.equals(mExposedActiveDevice)) {
++                return;
++            }
++            codecStatus = sm.takeCodecStatusForLhdcv3Switch();
++        }
++        if (codecStatus == null
++                || getOptionalCodecsEnabled(device)
++                        == BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED) {
++            return;
++        }
++        BluetoothCodecConfig codecConfig = A2dpCodecConfig.getLhdcv3SwitchConfig(codecStatus);
++        if (codecConfig != null) {
++            Log.i(TAG, "maybeSwitchToLhdcv3(" + device + "): switching to LHDC V3/V4");
++            mA2dpCodecConfig.setCodecConfigPreference(device, codecStatus, codecConfig);
++        }
++    }
++
+     /**
+      * Check for low-latency codec support and inform AdapterService
+      *
+diff --git a/android/app/src/com/android/bluetooth/a2dp/A2dpStateMachine.java b/android/app/src/com/android/bluetooth/a2dp/A2dpStateMachine.java
+index 2f48458..1490d48 100644
+--- a/android/app/src/com/android/bluetooth/a2dp/A2dpStateMachine.java
++++ b/android/app/src/com/android/bluetooth/a2dp/A2dpStateMachine.java
+@@ -103,6 +103,8 @@ final class A2dpStateMachine extends StateMachine {
+     private int mConnectionState = STATE_DISCONNECTED;
+     private int mLastConnectionState = -1;
+     private BluetoothCodecStatus mCodecStatus;
++    // Whether the switch to LHDC V3/V4 was already considered for the current connection.
++    private boolean mLhdcv3SwitchChecked = false;
+ 
+     // Disconnection reason from BluetoothStatusCodes.
+     private int mReason = 0;
+@@ -472,6 +474,9 @@ final class A2dpStateMachine extends StateMachine {
+                             + (currentMessage == null
+                                     ? "null"
+                                     : messageWhatToString(currentMessage.what)));
++            synchronized (A2dpStateMachine.this) {
++                mLhdcv3SwitchChecked = false;
++            }
+             mConnectionState = STATE_CONNECTED;
+ 
+             removeDeferredMessages(MESSAGE_CONNECT);
+@@ -603,6 +608,23 @@ final class A2dpStateMachine extends StateMachine {
+         }
+     }
+ 
++    /**
++     * Returns the codec status the first time it is complete in this connection, otherwise null.
++     * Later calls return null, so a codec selected by the user afterwards is kept.
++     */
++    synchronized BluetoothCodecStatus takeCodecStatusForLhdcv3Switch() {
++        if (mLhdcv3SwitchChecked || !isConnected() || mCodecStatus == null) {
++            return null;
++        }
++        // The capabilities are complete once the mandatory codec is listed.
++        if (mCodecStatus.getCodecsSelectableCapabilities().stream()
++                .noneMatch(BluetoothCodecConfig::isMandatoryCodec)) {
++            return null;
++        }
++        mLhdcv3SwitchChecked = true;
++        return mCodecStatus;
++    }
++
+     boolean isPlaying() {
+         synchronized (this) {
+             return mIsPlaying;
+@@ -652,6 +674,7 @@ final class A2dpStateMachine extends StateMachine {
+             // for this codec change event.
+             mA2dpService.updateOptionalCodecsSupport(mDevice);
+         }
++        mA2dpService.maybeSwitchToLhdcv3(mDevice);
+         mA2dpService.updateLowLatencyAudioSupport(mDevice);
+         if (mA2dpOffloadEnabled) {
+             boolean update = false;
 diff --git a/apex/Android.bp b/apex/Android.bp
 index d6c7dca..39801b4 100644
 --- a/apex/Android.bp
