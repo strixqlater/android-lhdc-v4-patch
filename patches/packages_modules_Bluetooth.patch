@@ -509,10 +509,10 @@ index a33ac5f..625cf96 100644
    return std::format("Unsupported codec vendor_id: 0x{:x} codec_id: 0x{:x}, codec info: {}",
 diff --git a/system/stack/a2dp/a2dp_vendor_lhdcv3.cc b/system/stack/a2dp/a2dp_vendor_lhdcv3.cc
 new file mode 100644
-index 0000000..3e794c2
+index 0000000..43bd525
 --- /dev/null
 +++ b/system/stack/a2dp/a2dp_vendor_lhdcv3.cc
-@@ -0,0 +1,580 @@
+@@ -0,0 +1,632 @@
 +/*
 + * Copyright (C) 2016, 2025 The Android Open Source Project
 + *
@@ -558,6 +558,14 @@ index 0000000..3e794c2
 +// 8 (adaptive). Values out of range fall back to adaptive.
 +constexpr char kQualityProperty[] = "persist.bluetooth.a2dp.lhdcv3.quality";
 +
++// Optional modes, both off by default. Read each time the codec is configured,
++// so a change applies from the next connection. The "debug." properties are lost
++// on reboot but can be set from adb shell without root; they win when set.
++constexpr char kLowLatencyProperty[] = "persist.bluetooth.a2dp.lhdcv3.low_latency";
++constexpr char kLowLatencyDebugProperty[] = "debug.bluetooth.a2dp.lhdcv3.low_latency";
++constexpr char kLlacProperty[] = "persist.bluetooth.a2dp.lhdcv3.llac";
++constexpr char kLlacDebugProperty[] = "debug.bluetooth.a2dp.lhdcv3.llac";
++
 +// LHDC V3/V4 codec information element.
 +struct tA2DP_LHDCV3_CIE {
 +  uint8_t sampleRate;        // A2DP_LHDCV3_SAMPLING_FREQ_*
@@ -565,6 +573,7 @@ index 0000000..3e794c2
 +  uint8_t version;           // A2DP_LHDCV3_VER*
 +  uint8_t maxTargetBitrate;  // A2DP_LHDCV3_MAX_BIT_RATE_*
 +  uint8_t channelSplitMode;  // A2DP_LHDCV3_CH_SPLIT_*
++  bool hasLL;
 +  bool hasLLAC;
 +  bool hasMinBitrate;
 +  bool hasV4;
@@ -572,8 +581,10 @@ index 0000000..3e794c2
 +  bool operator==(const tA2DP_LHDCV3_CIE&) const = default;
 +};
 +
-+// LLAC is a different bitstream sharing this codec ID. It is not offered: sinks
-+// supporting V4 are always configured for V4, other sinks for V3.
++// LLAC is a different bitstream sharing this codec ID. LLAC and low latency are
++// not advertised, but are selected for sinks supporting them if enabled by the
++// properties above. Otherwise sinks supporting V4 are configured for V4 and
++// other sinks for V3.
 +constexpr tA2DP_LHDCV3_CIE a2dp_lhdcv3_source_caps = {
 +        .sampleRate = A2DP_LHDCV3_SAMPLING_FREQ_44100 | A2DP_LHDCV3_SAMPLING_FREQ_48000 |
 +                      A2DP_LHDCV3_SAMPLING_FREQ_96000,
@@ -581,10 +592,15 @@ index 0000000..3e794c2
 +        .version = A2DP_LHDCV3_VER3 | A2DP_LHDCV3_VER4 | A2DP_LHDCV3_VER6,
 +        .maxTargetBitrate = A2DP_LHDCV3_MAX_BIT_RATE_900K,
 +        .channelSplitMode = A2DP_LHDCV3_CH_SPLIT_NONE | A2DP_LHDCV3_CH_SPLIT_TWS,
++        .hasLL = false,
 +        .hasLLAC = false,
 +        .hasMinBitrate = true,
 +        .hasV4 = true,
 +};
++
++// LLAC does not support 96 kHz.
++constexpr uint8_t kLlacSampleRates =
++        A2DP_LHDCV3_SAMPLING_FREQ_44100 | A2DP_LHDCV3_SAMPLING_FREQ_48000;
 +
 +struct SampleRateEntry {
 +  uint8_t cie;
@@ -677,7 +693,8 @@ index 0000000..3e794c2
 +  // P6
 +  *p_result++ = ie.sampleRate | ie.bitsPerSample;
 +  // P7
-+  *p_result++ = ie.version | ie.maxTargetBitrate | (ie.hasLLAC ? A2DP_LHDCV3_FEATURE_LLAC : 0);
++  *p_result++ = ie.version | ie.maxTargetBitrate | (ie.hasLL ? A2DP_LHDCV3_FEATURE_LL : 0) |
++                (ie.hasLLAC ? A2DP_LHDCV3_FEATURE_LLAC : 0);
 +  // P8
 +  *p_result++ = ie.channelSplitMode | (ie.hasMinBitrate ? A2DP_LHDCV3_FEATURE_MIN_BR : 0) |
 +                (ie.hasV4 ? A2DP_LHDCV3_FEATURE_V4 : 0);
@@ -717,6 +734,7 @@ index 0000000..3e794c2
 +  p_ie->bitsPerSample = p6 & A2DP_LHDCV3_BIT_FMT_MASK;
 +  p_ie->version = p7 & A2DP_LHDCV3_VERSION_MASK;
 +  p_ie->maxTargetBitrate = p7 & A2DP_LHDCV3_MAX_BIT_RATE_MASK;
++  p_ie->hasLL = (p7 & A2DP_LHDCV3_FEATURE_LL) != 0;
 +  p_ie->hasLLAC = (p7 & A2DP_LHDCV3_FEATURE_LLAC) != 0;
 +  p_ie->channelSplitMode = p8 & A2DP_LHDCV3_CH_SPLIT_MASK;
 +  p_ie->hasMinBitrate = (p8 & A2DP_LHDCV3_FEATURE_MIN_BR) != 0;
@@ -741,14 +759,29 @@ index 0000000..3e794c2
 +  return A2DP_SUCCESS;
 +}
 +
++bool is_enabled(const char* property, const char* debug_property) {
++  return osi_property_get_bool(debug_property, osi_property_get_bool(property, false));
++}
++
++// Whether LLAC is enabled and can be used with the sink described by |peer|.
++bool use_llac(const tA2DP_LHDCV3_CIE& peer) {
++  return peer.hasLLAC && (peer.version & (A2DP_LHDCV3_VER3 | A2DP_LHDCV3_VER6)) != 0 &&
++         (peer.sampleRate & kLlacSampleRates) != 0 && is_enabled(kLlacProperty, kLlacDebugProperty);
++}
++
++// Sample rates that can be used with the sink described by |peer|.
++uint8_t common_sample_rates(const tA2DP_LHDCV3_CIE& peer, bool llac) {
++  return a2dp_lhdcv3_source_caps.sampleRate & peer.sampleRate & (llac ? kLlacSampleRates : 0xFF);
++}
++
 +// Whether a stream can be set up with the sink described by |peer|.
 +bool is_peer_supported(const tA2DP_LHDCV3_CIE& peer) {
 +  if ((peer.version & a2dp_lhdcv3_source_caps.version) == 0) {
 +    log::warn("unsupported LHDC version 0x{:x}", peer.version);
 +    return false;
 +  }
-+  if (peer.hasLLAC && !peer.hasV4) {
-+    log::warn("LLAC-only sink is not supported");
++  if (peer.hasLLAC && !peer.hasV4 && !use_llac(peer)) {
++    log::warn("LLAC-only sink, and LLAC is disabled or cannot be used");
 +    return false;
 +  }
 +  return true;
@@ -787,7 +820,7 @@ index 0000000..3e794c2
 +    }
 +  } else if (quality != A2DP_LHDCV3_QUALITY_ABR) {
 +    int lowest = A2DP_LHDCV3_QUALITY_LOW1;
-+    if (config.hasMinBitrate) {
++    if (config.hasMinBitrate && !config.hasLLAC) {
 +      lowest = config.sampleRate == A2DP_LHDCV3_SAMPLING_FREQ_96000 ? A2DP_LHDCV3_QUALITY_LOW
 +                                                                    : A2DP_LHDCV3_QUALITY_LOW4;
 +    }
@@ -795,7 +828,11 @@ index 0000000..3e794c2
 +  }
 +
 +  // The sink limit always wins.
-+  const int highest = max_quality(config.maxTargetBitrate);
++  int highest = max_quality(config.maxTargetBitrate);
++  if (config.hasLLAC) {
++    // LLAC does not go higher.
++    highest = std::min(highest, A2DP_LHDCV3_QUALITY_LOW);
++  }
 +  if (quality != A2DP_LHDCV3_QUALITY_ABR && highest >= 0) {
 +    quality = std::min(quality, highest);
 +  }
@@ -870,6 +907,16 @@ index 0000000..3e794c2
 +  return A2DP_ParseInfoLhdcV3(&cie, p_codec_info, false) == A2DP_SUCCESS && cie.hasV4;
 +}
 +
++bool A2DP_VendorHasLlacFlagLhdcV3(const uint8_t* p_codec_info) {
++  tA2DP_LHDCV3_CIE cie;
++  return A2DP_ParseInfoLhdcV3(&cie, p_codec_info, false) == A2DP_SUCCESS && cie.hasLLAC;
++}
++
++bool A2DP_VendorHasLowLatencyFlagLhdcV3(const uint8_t* p_codec_info) {
++  tA2DP_LHDCV3_CIE cie;
++  return A2DP_ParseInfoLhdcV3(&cie, p_codec_info, false) == A2DP_SUCCESS && cie.hasLL;
++}
++
 +bool A2DP_VendorHasMinBitRateFlagLhdcV3(const uint8_t* p_codec_info) {
 +  tA2DP_LHDCV3_CIE cie;
 +  return A2DP_ParseInfoLhdcV3(&cie, p_codec_info, false) == A2DP_SUCCESS && cie.hasMinBitrate;
@@ -923,7 +970,8 @@ index 0000000..3e794c2
 +  }
 +  res << std::format("\tbits_depth: {} bits (0x{:x})\n", field, cie.bitsPerSample);
 +  res << "\tch_mode: Stereo\n";
-+  res << std::format("\tversion: 0x{:x} V4: {} LLAC: {}\n", cie.version, cie.hasV4, cie.hasLLAC);
++  res << std::format("\tversion: 0x{:x} V4: {} LLAC: {} low latency: {}\n", cie.version, cie.hasV4,
++                     cie.hasLLAC, cie.hasLL);
 +  res << std::format("\tmax target-rate: 0x{:x} min bit rate: {} split: 0x{:x}\n",
 +                     cie.maxTargetBitrate, cie.hasMinBitrate, cie.channelSplitMode);
 +  return res.str();
@@ -1018,7 +1066,8 @@ index 0000000..3e794c2
 +    return AVDTP_UNSUPPORTED_CONFIGURATION;
 +  }
 +
-+  const uint8_t sample_rates = a2dp_lhdcv3_source_caps.sampleRate & peer.sampleRate;
++  const bool llac = use_llac(peer);
++  const uint8_t sample_rates = common_sample_rates(peer, llac);
 +  const auto* sample_rate = select_entry(kSampleRates, sample_rates, codec_user_config_.sample_rate,
 +                                         codec_audio_config_.sample_rate);
 +  if (sample_rate == nullptr) {
@@ -1046,9 +1095,11 @@ index 0000000..3e794c2
 +                                      ? static_cast<uint8_t>(A2DP_LHDCV3_MAX_BIT_RATE_900K)
 +                                      : peer.maxTargetBitrate,
 +          .channelSplitMode = peer.channelSplitMode,
-+          .hasLLAC = false,
++          .hasLL = peer.hasLL && is_enabled(kLowLatencyProperty, kLowLatencyDebugProperty),
++          .hasLLAC = llac,
 +          .hasMinBitrate = peer.hasMinBitrate,
-+          .hasV4 = peer.hasV4,
++          // The two flags are exclusive in a configuration.
++          .hasV4 = peer.hasV4 && !llac,
 +  };
 +  const int quality = select_quality(codec_user_config_.codec_specific_1, result);
 +
@@ -1066,8 +1117,9 @@ index 0000000..3e794c2
 +  A2DP_BuildInfoLhdcV3(
 +          peer, is_capability ? ota_codec_peer_capability_.data() : ota_codec_peer_config_.data());
 +
-+  log::info("LHDC {} selected: {} Hz, {} bits, quality index {}", result.hasV4 ? "V4" : "V3",
-+            sample_rate->hz, bits_per_sample->bits, quality);
++  log::info("LHDC {} selected: {} Hz, {} bits, quality index {}, low latency {}",
++            result.hasLLAC ? "LLAC" : (result.hasV4 ? "V4" : "V3"), sample_rate->hz,
++            bits_per_sample->bits, quality, result.hasLL);
 +  return A2DP_SUCCESS;
 +}
 +
@@ -1086,7 +1138,7 @@ index 0000000..3e794c2
 +  }
 +
 +  codec_selectable_capability_.sample_rate =
-+          to_config_mask(kSampleRates, a2dp_lhdcv3_source_caps.sampleRate & peer.sampleRate);
++          to_config_mask(kSampleRates, common_sample_rates(peer, use_llac(peer)));
 +  codec_selectable_capability_.bits_per_sample = to_config_mask(
 +          kBitsPerSample, a2dp_lhdcv3_source_caps.bitsPerSample & peer.bitsPerSample);
 +  codec_selectable_capability_.channel_mode = BTAV_A2DP_CODEC_CHANNEL_MODE_STEREO;
@@ -1095,10 +1147,10 @@ index 0000000..3e794c2
 +}
 diff --git a/system/stack/a2dp/a2dp_vendor_lhdcv3_encoder.cc b/system/stack/a2dp/a2dp_vendor_lhdcv3_encoder.cc
 new file mode 100644
-index 0000000..7f39c2d
+index 0000000..2a394e2
 --- /dev/null
 +++ b/system/stack/a2dp/a2dp_vendor_lhdcv3_encoder.cc
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,457 @@
 +/*
 + * Copyright (C) 2016, 2025 The Android Open Source Project
 + *
@@ -1147,6 +1199,7 @@ index 0000000..7f39c2d
 +// Versions accepted by lhdcBT_get_handle().
 +#define LHDCBT_VERSION_V3 2
 +#define LHDCBT_VERSION_V4 3
++#define LHDCBT_VERSION_LLAC 4
 +
 +// Largest block handled here, in samples per channel.
 +#define LHDC_MAX_BLOCK_SAMPLES 1024
@@ -1156,6 +1209,7 @@ index 0000000..7f39c2d
 +
 +// A2DP LHDC encoder interval in milliseconds
 +#define A2DP_LHDCV3_ENCODER_INTERVAL_MS 20
++#define A2DP_LHDCV3_ENCODER_LL_INTERVAL_MS 10
 +
 +#if (BTA_AV_CO_CP_SCMS_T == TRUE)
 +#define A2DP_LHDCV3_OFFSET (AVDT_MEDIA_OFFSET + A2DP_LHDCV3_MPL_HDR_LEN + 1)
@@ -1202,6 +1256,11 @@ index 0000000..7f39c2d
 +  HANDLE_LHDC_BT handle;  // Not null only if the encoder is initialized
 +  tA2DP_FEEDING_PARAMS feeding_params;
 +  int quality;
++  int version;  // LHDCBT_VERSION_*
++  int max_payload;
++  bool min_bitrate_limit;
++  bool channel_split;
++  bool low_latency;
 +  uint32_t samples_per_block;
 +  uint32_t bytes_per_block;
 +
@@ -1238,6 +1297,30 @@ index 0000000..7f39c2d
 +  }
 +}
 +
++// Creates the encoder from the parameters saved in the control block.
++bool create_encoder() {
++  LhdcEncoderCb& cb = a2dp_lhdcv3_encoder_cb;
++  free_encoder();
++  cb.handle = lhdc_api.get_handle(cb.version);
++  if (cb.handle == nullptr) {
++    log::error("cannot get LHDC encoder handle");
++    return false;
++  }
++
++  lhdc_api.set_min_bitrate_limit(cb.handle, cb.min_bitrate_limit);
++  const int result =
++          lhdc_api.init_encoder(cb.handle, cb.feeding_params.sample_rate,
++                                cb.feeding_params.bits_per_sample, cb.quality,
++                                cb.channel_split ? 1 : 0, /* need_padding */ 0, cb.max_payload,
++                                static_cast<int>(a2dp_vendor_lhdcv3_get_encoder_interval_ms()));
++  if (result < 0) {
++    log::error("error initializing the LHDC encoder: {}", result);
++    free_encoder();
++    return false;
++  }
++  return true;
++}
++
 +// Creates and configures the encoder for the current codec configuration.
 +bool configure_encoder(uint16_t peer_mtu, A2dpCodecConfig* a2dp_codec_config) {
 +  LhdcEncoderCb& cb = a2dp_lhdcv3_encoder_cb;
@@ -1271,24 +1354,27 @@ index 0000000..7f39c2d
 +  max_payload -= 1;
 +#endif
 +
-+  const bool is_v4 = A2DP_VendorHasV4FlagLhdcV3(codec_info);
-+  cb.handle = lhdc_api.get_handle(is_v4 ? LHDCBT_VERSION_V4 : LHDCBT_VERSION_V3);
-+  if (cb.handle == nullptr) {
-+    log::error("cannot get LHDC encoder handle");
++  const char* name = "V3";
++  cb.version = LHDCBT_VERSION_V3;
++  if (A2DP_VendorHasLlacFlagLhdcV3(codec_info)) {
++    name = "LLAC";
++    cb.version = LHDCBT_VERSION_LLAC;
++  } else if (A2DP_VendorHasV4FlagLhdcV3(codec_info)) {
++    name = "V4";
++    cb.version = LHDCBT_VERSION_V4;
++  }
++  cb.max_payload = max_payload;
++  cb.min_bitrate_limit = A2DP_VendorHasMinBitRateFlagLhdcV3(codec_info);
++  cb.channel_split = A2DP_VendorIsChannelSplitLhdcV3(codec_info);
++  cb.low_latency = A2DP_VendorHasLowLatencyFlagLhdcV3(codec_info);
++  if (!create_encoder()) {
 +    return false;
 +  }
-+
-+  lhdc_api.set_min_bitrate_limit(cb.handle, A2DP_VendorHasMinBitRateFlagLhdcV3(codec_info));
-+  const int result =
-+          lhdc_api.init_encoder(cb.handle, sample_rate, bits_per_sample, cb.quality,
-+                                A2DP_VendorIsChannelSplitLhdcV3(codec_info) ? 1 : 0,
-+                                /* need_padding */ 0, max_payload, A2DP_LHDCV3_ENCODER_INTERVAL_MS);
-+  if (result < 0) {
-+    log::error("error initializing the LHDC encoder: {}", result);
-+    return false;
++  if (cb.version != LHDCBT_VERSION_LLAC) {
++    // Not supported by the library for LLAC, which uses the initial quality.
++    lhdc_api.set_max_bitrate(cb.handle, max_quality);
++    lhdc_api.set_bitrate(cb.handle, cb.quality);
 +  }
-+  lhdc_api.set_max_bitrate(cb.handle, max_quality);
-+  lhdc_api.set_bitrate(cb.handle, cb.quality);
 +
 +  const int block_size = lhdc_api.get_block_size(cb.handle);
 +  if (block_size <= 0 || block_size > LHDC_MAX_BLOCK_SAMPLES) {
@@ -1300,9 +1386,9 @@ index 0000000..7f39c2d
 +
 +  log::info(
 +          "LHDC {} encoder ready: sample_rate={} bits_per_sample={} quality={} max_quality={} "
-+          "max_payload={} block_size={}",
-+          is_v4 ? "V4" : "V3", sample_rate, bits_per_sample, cb.quality, max_quality, max_payload,
-+          block_size);
++          "max_payload={} block_size={} interval={}ms",
++          name, sample_rate, bits_per_sample, cb.quality, max_quality, max_payload,
++          block_size, a2dp_vendor_lhdcv3_get_encoder_interval_ms());
 +  return true;
 +}
 +
@@ -1423,13 +1509,19 @@ index 0000000..7f39c2d
 +  cb.packet_seq = 0;
 +  cb.packet_pcm_bytes = 0;
 +  cb.bytes_per_tick = cb.feeding_params.sample_rate * cb.feeding_params.bits_per_sample / 8 *
-+                      cb.feeding_params.channel_count * A2DP_LHDCV3_ENCODER_INTERVAL_MS / 1000;
++                      cb.feeding_params.channel_count *
++                      static_cast<uint32_t>(a2dp_vendor_lhdcv3_get_encoder_interval_ms()) / 1000;
 +
 +  if (cb.handle != nullptr && cb.quality == A2DP_LHDCV3_QUALITY_ABR) {
-+    // The library restarts the adaptive bit rate only when entering the
-+    // adaptive mode, so leave it first.
-+    lhdc_api.set_bitrate(cb.handle, A2DP_LHDCV3_QUALITY_LOW);
-+    lhdc_api.set_bitrate(cb.handle, A2DP_LHDCV3_QUALITY_ABR);
++    // Restart the adaptive bit rate.
++    if (cb.version == LHDCBT_VERSION_LLAC) {
++      // The library cannot do it for LLAC, and is slow to raise the bit rate.
++      create_encoder();
++    } else {
++      // This happens only when entering the adaptive mode, so leave it first.
++      lhdc_api.set_bitrate(cb.handle, A2DP_LHDCV3_QUALITY_LOW);
++      lhdc_api.set_bitrate(cb.handle, A2DP_LHDCV3_QUALITY_ABR);
++    }
 +  }
 +  log::info("PCM bytes per tick {}", cb.bytes_per_tick);
 +}
@@ -1437,7 +1529,8 @@ index 0000000..7f39c2d
 +void a2dp_vendor_lhdcv3_feeding_flush(void) { a2dp_lhdcv3_encoder_cb.counter = 0; }
 +
 +uint64_t a2dp_vendor_lhdcv3_get_encoder_interval_ms(void) {
-+  return A2DP_LHDCV3_ENCODER_INTERVAL_MS;
++  return a2dp_lhdcv3_encoder_cb.low_latency ? A2DP_LHDCV3_ENCODER_LL_INTERVAL_MS
++                                            : A2DP_LHDCV3_ENCODER_INTERVAL_MS;
 +}
 +
 +int a2dp_vendor_lhdcv3_get_effective_frame_size(void) { return a2dp_lhdcv3_encoder_cb.TxAaMtuSize; }
@@ -1449,13 +1542,13 @@ index 0000000..7f39c2d
 +  }
 +
 +  // PCM data due since the previous tick.
-+  uint64_t us_this_tick = A2DP_LHDCV3_ENCODER_INTERVAL_MS * 1000;
++  const uint64_t interval_us = a2dp_vendor_lhdcv3_get_encoder_interval_ms() * 1000;
++  uint64_t us_this_tick = interval_us;
 +  if (cb.last_frame_us != 0) {
 +    us_this_tick = timestamp_us - cb.last_frame_us;
 +  }
 +  cb.last_frame_us = timestamp_us;
-+  cb.counter += static_cast<uint32_t>(cb.bytes_per_tick * us_this_tick /
-+                                      (A2DP_LHDCV3_ENCODER_INTERVAL_MS * 1000));
++  cb.counter += static_cast<uint32_t>(cb.bytes_per_tick * us_this_tick / interval_us);
 +
 +  // Up to 24 bits per sample, but keep room for 32.
 +  static uint8_t pcm[LHDC_MAX_BLOCK_SAMPLES * 2 * 4];
@@ -1507,6 +1600,8 @@ index 0000000..7f39c2d
 +  dprintf(fd, "  PCM read bytes (expected/actual)                        : %zu / %zu\n",
 +          cb.stats.media_read_total_expected_read_bytes,
 +          cb.stats.media_read_total_actual_read_bytes);
++  dprintf(fd, "  LHDC LLAC / low latency                                 : %s / %s\n",
++          cb.version == LHDCBT_VERSION_LLAC ? "true" : "false", cb.low_latency ? "true" : "false");
 +  dprintf(fd, "  LHDC quality index (8 = adaptive)                       : %d\n", cb.quality);
 +  dprintf(fd, "  LHDC transmission bitrate (Kbps)                        : %d\n",
 +          cb.handle != nullptr ? lhdc_api.get_bitrate(cb.handle) : 0);
@@ -1542,10 +1637,10 @@ index 73eb300..062b313 100644
  /// Parse the standardized codec identifier from the Media Codec Capabilities.
 diff --git a/system/stack/include/a2dp_vendor_lhdcv3.h b/system/stack/include/a2dp_vendor_lhdcv3.h
 new file mode 100644
-index 0000000..f40a0a7
+index 0000000..6d20d37
 --- /dev/null
 +++ b/system/stack/include/a2dp_vendor_lhdcv3.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,99 @@
 +/*
 + * Copyright (C) 2016, 2025 The Android Open Source Project
 + *
@@ -1619,6 +1714,8 @@ index 0000000..f40a0a7
 +bool A2DP_VendorHasV4FlagLhdcV3(const uint8_t* p_codec_info);
 +
 +// Whether the sink asked for a minimum bit rate.
++bool A2DP_VendorHasLlacFlagLhdcV3(const uint8_t* p_codec_info);
++bool A2DP_VendorHasLowLatencyFlagLhdcV3(const uint8_t* p_codec_info);
 +bool A2DP_VendorHasMinBitRateFlagLhdcV3(const uint8_t* p_codec_info);
 +
 +// Whether the configuration uses split channels.
@@ -1645,10 +1742,10 @@ index 0000000..f40a0a7
 +bool A2DP_VendorInitCodecConfigLhdcV3(AvdtpSepConfig* p_cfg);
 diff --git a/system/stack/include/a2dp_vendor_lhdcv3_constants.h b/system/stack/include/a2dp_vendor_lhdcv3_constants.h
 new file mode 100644
-index 0000000..78c6a27
+index 0000000..7593639
 --- /dev/null
 +++ b/system/stack/include/a2dp_vendor_lhdcv3_constants.h
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,87 @@
 +/*
 + * Copyright (C) 2016, 2025 The Android Open Source Project
 + *
@@ -1704,7 +1801,8 @@ index 0000000..78c6a27
 +#define A2DP_LHDCV3_MAX_BIT_RATE_900K 0x00
 +#define A2DP_LHDCV3_MAX_BIT_RATE_500K 0x10
 +#define A2DP_LHDCV3_MAX_BIT_RATE_400K 0x20
-+// P7[6] Low latency: not supported by this implementation.
++// P7[6] Low latency
++#define A2DP_LHDCV3_FEATURE_LL 0x40
 +// P7[7] LLAC
 +#define A2DP_LHDCV3_FEATURE_LLAC 0x80
 +

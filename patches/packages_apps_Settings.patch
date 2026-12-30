@@ -1,0 +1,165 @@
+diff --git a/res/values-ko/cm_strings.xml b/res/values-ko/cm_strings.xml
+index 4c53d3a..07e9297 100644
+--- a/res/values-ko/cm_strings.xml
++++ b/res/values-ko/cm_strings.xml
+@@ -102,4 +102,8 @@
+     <string name="battery_design_capacity_summary">%1$d mAh</string>
+     <string name="battery_maximum_capacity">최대 용량</string>
+     <string name="battery_maximum_capacity_summary">%1$d mAh (%2$d%%)</string>
++    <string name="bluetooth_lhdcv3_low_latency">LHDC V3/V4 저지연 모드</string>
++    <string name="bluetooth_lhdcv3_low_latency_summary">지원하는 헤드폰에 저지연을 요청합니다. 소리가 더 자주 끊길 수 있습니다. 다음 연결부터 적용됩니다.</string>
++    <string name="bluetooth_lhdcv3_llac">LHDC LLAC</string>
++    <string name="bluetooth_lhdcv3_llac_summary">지원하는 헤드폰에서 LHDC V3/V4 대신 LLAC을 사용합니다. 최대 48kHz, 400kbps입니다. 다음 연결부터 적용됩니다.</string>
+ </resources>
+diff --git a/res/values/cm_strings.xml b/res/values/cm_strings.xml
+index 8b8d9ff..4bbf38c 100644
+--- a/res/values/cm_strings.xml
++++ b/res/values/cm_strings.xml
+@@ -191,4 +191,10 @@
+     <string name="face_enrolling_close_to_continue">Fold phone during setup</string>
+     <string name="face_enrolling_close_to_continue_description">The phone must be folded to set up or use Face Unlock</string>
+     <string name="face_enrolling_do_it_later">Do it later</string>
++
++    <!-- Bluetooth developer options: optional modes of the LHDC V3/V4 codec -->
++    <string name="bluetooth_lhdcv3_low_latency">LHDC V3/V4 low latency</string>
++    <string name="bluetooth_lhdcv3_low_latency_summary">Request low latency from headphones that support it. Audio may cut out more often. Applies from the next connection.</string>
++    <string name="bluetooth_lhdcv3_llac">LHDC LLAC</string>
++    <string name="bluetooth_lhdcv3_llac_summary">Use LLAC instead of LHDC V3/V4 on headphones that support it. Limited to 48 kHz and 400 kbps. Applies from the next connection.</string>
+ </resources>
+diff --git a/res/xml/bluetooth_development_settings.xml b/res/xml/bluetooth_development_settings.xml
+index 7e700f2..98821fd 100644
+--- a/res/xml/bluetooth_development_settings.xml
++++ b/res/xml/bluetooth_development_settings.xml
+@@ -167,6 +167,16 @@
+             android:positiveButtonText=""
+             android:negativeButtonText="@string/dlg_ok"/>
+ 
++        <SwitchPreferenceCompat
++            android:key="bluetooth_lhdcv3_low_latency"
++            android:title="@string/bluetooth_lhdcv3_low_latency"
++            android:summary="@string/bluetooth_lhdcv3_low_latency_summary" />
++
++        <SwitchPreferenceCompat
++            android:key="bluetooth_lhdcv3_llac"
++            android:title="@string/bluetooth_lhdcv3_llac"
++            android:summary="@string/bluetooth_lhdcv3_llac_summary" />
++
+         <ListPreference
+             android:key="bluetooth_max_connected_audio_devices"
+             android:title="@string/bluetooth_max_connected_audio_devices_string"
+diff --git a/src/com/android/settings/development/bluetooth/BluetoothDevelopmentSettingsFragment.kt b/src/com/android/settings/development/bluetooth/BluetoothDevelopmentSettingsFragment.kt
+index 442bd24..836fe30 100644
+--- a/src/com/android/settings/development/bluetooth/BluetoothDevelopmentSettingsFragment.kt
++++ b/src/com/android/settings/development/bluetooth/BluetoothDevelopmentSettingsFragment.kt
+@@ -205,6 +205,8 @@ class BluetoothDevelopmentSettingsFragment :
+                 BluetoothQualityDialogPreferenceController(context, lifecycle, a2dpConfigStore),
+                 BluetoothChannelModeDialogPreferenceController(context, lifecycle, a2dpConfigStore),
+                 BluetoothHDAudioPreferenceController(context, lifecycle, a2dpConfigStore, fragment),
++                BluetoothLhdcV3ModePreferenceController.forLowLatency(context),
++                BluetoothLhdcV3ModePreferenceController.forLlac(context),
+             )
+         }
+ 
+diff --git a/src/com/android/settings/development/bluetooth/BluetoothLhdcV3ModePreferenceController.java b/src/com/android/settings/development/bluetooth/BluetoothLhdcV3ModePreferenceController.java
+new file mode 100644
+index 0000000..838562e
+--- /dev/null
++++ b/src/com/android/settings/development/bluetooth/BluetoothLhdcV3ModePreferenceController.java
+@@ -0,0 +1,97 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.settings.development.bluetooth;
++
++import android.content.Context;
++import android.os.SystemProperties;
++
++import androidx.preference.Preference;
++import androidx.preference.TwoStatePreference;
++
++import com.android.settings.core.PreferenceControllerMixin;
++import com.android.settingslib.development.DeveloperOptionsPreferenceController;
++
++/**
++ * Switch for an optional mode of the LHDC V3/V4 Bluetooth codec.
++ *
++ * <p>The Bluetooth stack reads the property each time it configures the codec, so the setting is
++ * kept across connections and reboots, and a change applies from the next connection.
++ */
++public class BluetoothLhdcV3ModePreferenceController extends DeveloperOptionsPreferenceController
++        implements Preference.OnPreferenceChangeListener, PreferenceControllerMixin {
++
++    static final String LOW_LATENCY_KEY = "bluetooth_lhdcv3_low_latency";
++    static final String LLAC_KEY = "bluetooth_lhdcv3_llac";
++
++    private static final String LOW_LATENCY_PROPERTY = "bluetooth.a2dp.lhdcv3.low_latency";
++    private static final String LLAC_PROPERTY = "bluetooth.a2dp.lhdcv3.llac";
++
++    private final String mKey;
++    private final String mProperty;
++    // Can be set from adb shell; the Bluetooth stack prefers it over mProperty when set.
++    private final String mDebugProperty;
++
++    private BluetoothLhdcV3ModePreferenceController(Context context, String key, String name) {
++        super(context);
++        mKey = key;
++        mProperty = "persist." + name;
++        mDebugProperty = "debug." + name;
++    }
++
++    /** Creates the controller of the low latency switch. */
++    public static BluetoothLhdcV3ModePreferenceController forLowLatency(Context context) {
++        return new BluetoothLhdcV3ModePreferenceController(
++                context, LOW_LATENCY_KEY, LOW_LATENCY_PROPERTY);
++    }
++
++    /** Creates the controller of the LLAC switch. */
++    public static BluetoothLhdcV3ModePreferenceController forLlac(Context context) {
++        return new BluetoothLhdcV3ModePreferenceController(context, LLAC_KEY, LLAC_PROPERTY);
++    }
++
++    @Override
++    public String getPreferenceKey() {
++        return mKey;
++    }
++
++    @Override
++    public boolean onPreferenceChange(Preference preference, Object newValue) {
++        setMode((Boolean) newValue);
++        return true;
++    }
++
++    @Override
++    public void updateState(Preference preference) {
++        ((TwoStatePreference) mPreference)
++                .setChecked(
++                        SystemProperties.getBoolean(
++                                mDebugProperty, SystemProperties.getBoolean(mProperty, false)));
++    }
++
++    @Override
++    protected void onDeveloperOptionsSwitchDisabled() {
++        super.onDeveloperOptionsSwitchDisabled();
++        setMode(false);
++        ((TwoStatePreference) mPreference).setChecked(false);
++    }
++
++    private void setMode(boolean enabled) {
++        SystemProperties.set(mProperty, Boolean.toString(enabled));
++        // Do not let an old value set from adb shell override the switch.
++        SystemProperties.set(mDebugProperty, "");
++    }
++}

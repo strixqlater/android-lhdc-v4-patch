@@ -14,7 +14,7 @@ COMMIT=014aede3c1e784b5ca7027480244e2f972daa65a
 MD5=117c5944a61e4d2ed82cff32a2c0b9fa
 DEST="$TOP/external/liblhdc"
 
-PROJECTS=(packages/modules/Bluetooth frameworks/base bionic)
+PROJECTS=(packages/modules/Bluetooth packages/apps/Settings frameworks/base bionic)
 patch_of() { echo "$HERE/patches/${1//\//_}.patch"; }
 
 for p in "${PROJECTS[@]}"; do
