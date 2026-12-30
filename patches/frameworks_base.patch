@@ -1,0 +1,15 @@
+diff --git a/media/java/android/media/AudioSystem.java b/media/java/android/media/AudioSystem.java
+index 752ade8..51e49f4 100644
+--- a/media/java/android/media/AudioSystem.java
++++ b/media/java/android/media/AudioSystem.java
+@@ -427,6 +427,10 @@ public class AudioSystem
+         if (codecId == BluetoothCodecType.CODEC_ID_LHDCV5) {
+             return AudioSystem.AUDIO_FORMAT_LHDC;
+         }
++        // LHDC V3 and V4. The upper byte is missing if the a2dp_ldac_api flag is disabled.
++        if (codecId == 0x4c33_053a_ffL || codecId == (0x4c33_053a_ffL & 0xFFFFFFFFL)) {
++            return AudioSystem.AUDIO_FORMAT_LHDC;
++        }
+         Log.e(TAG, "Unknown A2DP BT codec: " + codecId + " for conversion to audio format");
+         return AudioSystem.AUDIO_FORMAT_DEFAULT;
+     }

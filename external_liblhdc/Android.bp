@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// LHDC V3/V4 encoder for com.android.bt.
+//
+// liblhdc.so is a Savitech prebuilt without a published license: for personal
+// builds only, do not redistribute it or a ROM containing it.
+
+cc_prebuilt_library_shared {
+    name: "liblhdc",
+    compile_multilib: "64",
+    enabled: false,
+    arch: {
+        arm64: {
+            enabled: true,
+            srcs: ["libs/arm64-v8a/liblhdc.so"],
+        },
+    },
+    export_include_dirs: ["include"],
+    shared_libs: [
+        "liblog",
+        "libstdc++",
+    ],
+    strip: {
+        none: true,
+    },
+    // Built for 4 KB pages, which is what panther uses.
+    ignore_max_page_size: true,
+    apex_available: [
+        "//apex_available:platform",
+        "com.android.bt",
+    ],
+    min_sdk_version: "33",
+}
+
+cc_library_shared {
+    name: "liblhdcBT_enc",
+    compile_multilib: "64",
+    enabled: false,
+    arch: {
+        arm64: {
+            enabled: true,
+        },
+    },
+    export_include_dirs: ["inc"],
+    local_include_dirs: ["include"],
+    srcs: ["src/lhdcBT_enc.c"],
+    cflags: [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-but-set-variable",
+    ],
+    shared_libs: [
+        "libcutils",
+        "liblhdc",
+        "liblog",
+    ],
+    apex_available: [
+        "//apex_available:platform",
+        "com.android.bt",
+    ],
+    min_sdk_version: "33",
+}
